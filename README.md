@@ -1,145 +1,72 @@
-# Redis High Availability: 3-Node Cluster with Sentinel and Priority-Based Master Election
+# Redis high availability with Sentinel
 
-## Architecture Overview
-- 3 Redis instances (master + replicas)
-- 3 Sentinel instances (monitoring + failover)
-- HAProxy for load balancing
-- Priority-based failover using Sentinel priority
+A local lab for understanding replication, leader election and client discovery. The diagram shows the logical layout. All six processes in this exercise share one host, so the lab demonstrates process failure only.
 
-![Architecture](architecture.png)
+![Redis, Sentinel and an optional HAProxy layer](architecture.png)
 
----
+## Run an isolated lab
 
-## Installation Steps
-
-### 1. System Preparation (All Redis nodes)
+Use a disposable Linux machine with Bash, Redis Server, Sentinel support and redis-cli installed. Reserve ports 6379–6381 and 26379–26381 for the lab. Start with a fresh shell and keep it open for cleanup.
 
 ```bash
-sudo apt update
-sudo apt install build-essential tcl wget -y
-sudo adduser --system --group --no-create-home redis
-sudo mkdir /etc/redis
-sudo mkdir /var/lib/redis
-sudo chown redis:redis /var/lib/redis
-sudo chmod 770 /var/lib/redis
-```
-
----
-
-### 2. Redis Installation
-
-```bash
-cd /tmp
-wget http://download.redis.io/releases/redis-6.2.6.tar.gz
-tar xzf redis-6.2.6.tar.gz
-cd redis-6.2.6
-make
-make test
-sudo make install
-```
-
----
-
-### 3. Configure Redis (All nodes)
-
-**Example redis.conf (Node1, Master)**
-
-```conf
+lab=$(mktemp -d)
+for port in 6379 6380 6381; do
+  mkdir "$lab/$port"
+  cat > "$lab/$port/redis.conf" <<EOF
 bind 127.0.0.1
-port 6379
-dir /var/lib/redis
-protected-mode yes
+port $port
+dir $lab/$port
+logfile $lab/$port/redis.log
 appendonly yes
+EOF
+  if [ "$port" != 6379 ]; then
+    echo "replicaof 127.0.0.1 6379" >> "$lab/$port/redis.conf"
+  fi
+  redis-server "$lab/$port/redis.conf" &
+  echo $! > "$lab/$port/process.pid"
+done
 ```
 
-**Node2 (Replica)**
+Check that the primary reports two connected replicas before continuing.
 
-```conf
+```bash
+redis-cli -p 6379 INFO replication
+```
+
+Each Sentinel needs its own writable configuration. A quorum of two is required to declare the primary objectively down. A majority must authorize the failover.
+
+```bash
+for port in 26379 26380 26381; do
+  mkdir "$lab/$port"
+  cat > "$lab/$port/sentinel.conf" <<EOF
 bind 127.0.0.1
-port 6380
-dir /var/lib/redis
-replicaof 127.0.0.1 6379
-```
-
-**Node3 (Replica)**
-
-```conf
-bind 127.0.0.1
-port 6381
-dir /var/lib/redis
-replicaof 127.0.0.1 6379
-```
-
----
-
-### 4. Configure Sentinel (All nodes)
-
-**Example sentinel.conf**
-
-```conf
-port 26379
+port $port
+dir $lab/$port
+logfile $lab/$port/sentinel.log
 sentinel monitor mymaster 127.0.0.1 6379 2
 sentinel down-after-milliseconds mymaster 5000
-sentinel failover-timeout mymaster 10000
+sentinel failover-timeout mymaster 60000
 sentinel parallel-syncs mymaster 1
+EOF
+  redis-server "$lab/$port/sentinel.conf" --sentinel &
+  echo $! > "$lab/$port/process.pid"
+done
 ```
 
----
-
-### 5. Start All (All nodes)
+## Check discovery
 
 ```bash
-redis-server /etc/redis/redis.conf
-redis-sentinel /etc/redis/sentinel.conf
+redis-cli -p 26379 SENTINEL ckquorum mymaster
+redis-cli -p 26379 SENTINEL get-master-addr-by-name mymaster
+redis-cli -p 26379 SENTINEL replicas mymaster
 ```
 
----
+Expect quorum to become available, the initial primary on port 6379 and two replicas. During a planned lab failover, compare the discovered port before and after the election. Confirm the role on the new port with `INFO replication`. Replication is asynchronous, so an acknowledged write can be lost during failover.
 
-### 6. Verify Configuration
+## Cleanup
 
-```bash
-redis-cli -p 6379 info replication
-```
+In the original shell, use `jobs -l` to identify the six lab processes. Stop only those jobs with Bash job identifiers, for example `kill %1` if job 1 belongs to this lab. The configuration and logs remain in `$lab` for inspection.
 
-Expected output:
-```
-role:master
-connected_slaves:2
-slave0:ip=127.0.0.1,port=6380,state=online
-slave1:ip=127.0.0.1,port=6381,state=online
-```
+## Design notes
 
----
-
-### 7. HAProxy Setup (Optional)
-
-**haproxy.cfg**
-
-```conf
-frontend redis_front
-   bind *:6379
-   default_backend redis_back
-
-backend redis_back
-   option tcp-check
-   tcp-check connect
-   tcp-check send PING
-
-   tcp-check expect string +PONG
-   tcp-check send info\ replication
-
-   tcp-check expect string role:master
-   tcp-check send QUIT
-
-   tcp-check expect string +OK
-   server redis1 127.0.0.1:6379 check inter 1s
-   server redis2 127.0.0.1:6380 check inter 1s
-   server redis3 127.0.0.1:6381 check inter 1s
-```
-
----
-
-## Notes
-- Adjust IPs/ports based on your environment.
-- Use systemd service files for Redis/Sentinel in production.
-- Tune `appendonly`, `maxmemory`, and persistence based on workload.
+Use independent failure domains for a real deployment. Prefer Sentinel-aware clients. An optional HAProxy write endpoint must use a separate listener port and route only to the current primary. A successful PING alone cannot identify a writable primary.
